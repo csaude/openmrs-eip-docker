@@ -15,9 +15,20 @@
 #              2. pulls the deployment files of the mode (pull_release_artifacts.sh,
 #                 docker-compose.yml, eip.template.env) from hub.csaude.org.mz
 #                 into ./dbsync
-#              3. creates ./dbsync/eip.env from eip.template.env (and, on the central
-#                 server, ./dbsync/mgt-db.env from mgt-db.template.env) when it is
-#                 missing and stops, so that it can be filled in
+#              3. sets up the configuration files: ./dbsync/eip.env and, on the
+#                 central server, ./dbsync/mgt-db.env and ./dbsync/mgt-db.my.cnf
+#                 - new deploy (the file is missing): <file>.mig is built from the
+#                   configuration of the existing installation, which is copied (not
+#                   changed): on the central server <shared dir>/conf/eip/dbsync.env,
+#                   dbsync-users.properties and mgt-db.env, and
+#                   ./mysql-dbsync-central/prod.my.cnf. It is asked whether to use it
+#                   as <file>; if not it stops, to review it and rename it. Without an
+#                   existing configuration <file> is created from the template and it
+#                   stops, so that it can be filled in
+#                 - upgrade (the file exists): it is never changed. When the published
+#                   one changed (env files: keys added or removed) <file>.new (with the
+#                   current values) and <file>.diff are created, to be applied manually
+#                   (cd dbsync && patch < <file>.diff)
 #              4. runs ./dbsync/pull_release_artifacts.sh, which pulls the image, the
 #                 release (release_stuff, install.sh, jars) and accepts the optional
 #                 openmrs_version (remote only) and release_tag arguments
@@ -58,6 +69,7 @@ DBSYNC_DIR="$PROJECT_DIR/dbsync"
 DBSYNC_COMPOSE_PATH="dbsync/docker-compose.yml"
 MGT_DB_COMPOSE_PATH="dbsync/docker-compose.mgt-db.yml"
 MGT_DB_SERVICE="mysql-dbsync-central"
+DEPLOY_STAGING_DIR="$DBSYNC_DIR/.deploy-pull"
 MANAGED_MARK="# managed by dbsync.sh"
 DEPLOY_ARTIFACT_REPO="${DEPLOY_ARTIFACT_REPO:-hub.csaude.org.mz/dbsync/dbsync-deploy}"
 ORAS_VERSION="${ORAS_VERSION:-1.3.5}"
@@ -258,17 +270,201 @@ installOras(){
 	echo "ORAS INSTALLED: $(oras version | head -n 1)"
 }
 
+# Pulls the deployment files into DEPLOY_STAGING_DIR and installs them in DBSYNC_DIR,
+# except the configuration files (CONFIG_FILES), which are handled by setupConfigFiles
 pullDeploymentFiles(){
 	echo "PULLING $DEPLOY_ARTIFACT_REPO:$MODE INTO $DBSYNC_DIR"
 
-	mkdir -p "$DBSYNC_DIR"
+	rm -fr "$DEPLOY_STAGING_DIR"
+	mkdir -p "$DEPLOY_STAGING_DIR"
 
-	if ! oras pull "$DEPLOY_ARTIFACT_REPO:$MODE" -o "$DBSYNC_DIR"; then
+	if ! oras pull "$DEPLOY_ARTIFACT_REPO:$MODE" -o "$DEPLOY_STAGING_DIR"; then
+		rm -fr "$DEPLOY_STAGING_DIR"
 		echo "Could not pull $DEPLOY_ARTIFACT_REPO:$MODE. If the repository is private run \"docker login $REGISTRY\" and try again" >&2
 		exit 1
 	fi
 
+	for file in "$DEPLOY_STAGING_DIR"/*; do
+		if ! echo " $CONFIG_FILES " | grep -q " $(basename "$file") "; then
+			cp "$file" "$DBSYNC_DIR/"
+		fi
+	done
+
 	chmod +x "$DBSYNC_DIR/pull_release_artifacts.sh"
+}
+
+# Template of the configuration file $1 in the deployment files
+configTemplate(){
+	case "$1" in
+		*.env) echo "$DEPLOY_STAGING_DIR/${1%.env}.template.env" ;;
+		*) echo "$DEPLOY_STAGING_DIR/$1" ;;
+	esac
+}
+
+# Prints the key=value lines of the configuration the existing (pre-dbsync.sh)
+# installation used for the configuration file $1. Prints nothing when there is none
+existingConfig(){
+	[ "$MODE" = "central" ] || return 0
+
+	# centralization-docker-setup keeps its configuration in the shared dir of /etc/profile.d/centralization.sh
+	conf_dir="${docker_containers_shared_dir:-/home/eip/shared}/conf/eip"
+
+	case "$1" in
+		eip.env)
+			if [ -f "$conf_dir/dbsync.env" ]; then
+				EXISTING_CONFIG_SOURCES="$conf_dir/dbsync.env"
+				cat "$conf_dir/dbsync.env"
+				echo ""
+			fi
+			# Without the databases in the compose file (docker-compose.prod.no.db.yml) the
+			# old service reached them through extra_hosts with these shell variables
+			if [ -n "$EXISTING_CONFIG_SOURCES" ] && ! echo " $DBSYNC_COMPOSE_PATHS " | grep -q " $MGT_DB_COMPOSE_PATH "; then
+				for host_var in openmrs_db_host dbsync_db_host; do
+					host_value=$(eval echo "\${$host_var:-}")
+					if [ -n "$host_value" ]; then
+						echo "MIGRATED $host_var=$host_value FROM THE SHELL (it was an extra_hosts entry)" >&2
+						echo "$host_var=$host_value"
+					fi
+				done
+			fi
+			# <user>=<password> of the dbsync console
+			if [ -f "$conf_dir/dbsync-users.properties" ]; then
+				EXISTING_CONFIG_SOURCES="$EXISTING_CONFIG_SOURCES $conf_dir/dbsync-users.properties"
+				grep -v '^[[:space:]]*\(#\|$\)' "$conf_dir/dbsync-users.properties" | head -n 1 | tr -d '\r' \
+					| sed 's/^\([^=]*\)=\(.*\)$/eip_user=\1\neip_pass=\2/'
+			fi ;;
+		mgt-db.env)
+			if [ -f "$conf_dir/mgt-db.env" ]; then
+				EXISTING_CONFIG_SOURCES="$conf_dir/mgt-db.env"
+				cat "$conf_dir/mgt-db.env"
+			fi ;;
+		mgt-db.my.cnf)
+			if [ -f "$PROJECT_DIR/mysql-dbsync-central/prod.my.cnf" ]; then
+				EXISTING_CONFIG_SOURCES="$PROJECT_DIR/mysql-dbsync-central/prod.my.cnf"
+				cat "$EXISTING_CONFIG_SOURCES"
+			fi ;;
+	esac
+}
+
+# Prints the env template $1 with the values of the key=value lines of the file $2
+# (the last one wins). The keys of $2 that are not in the template are kept at the end
+mergeEnv(){
+	awk '
+		function key(line) { return substr(line, 1, index(line, "=") - 1) }
+		/^[ \t]*(#|$)/ { if (FNR == NR) next; print; next }
+		{ sub(/\r$/, "") }
+		FNR == NR { if (index($0, "=") > 1) { k = key($0); if (!(k in value)) order[++n] = k; value[k] = substr($0, index($0, "=") + 1) } next }
+		index($0, "=") > 1 && (key($0) in value) { k = key($0); print k "=" value[k]; used[k] = 1; next }
+		{ print }
+		END {
+			for (i = 1; i <= n; i++) if (!(order[i] in used)) extra = extra order[i] "=" value[order[i]] "\n"
+			if (extra != "") printf "\n# Not in the template, kept from the existing configuration\n%s", extra
+		}' "$2" "$1"
+}
+
+# Keys of the env file $1, sorted
+envKeys(){
+	sed -n 's/^\([A-Za-z_][A-Za-z0-9_.]*\)=.*/\1/p' "$1" | sort -u
+}
+
+# Creates the configuration files of DBSYNC_DIR (CONFIG_FILES) that are missing and
+# reports the changes of the published ones:
+#   - new deploy: <file>.mig, built from the configuration of the existing installation
+#     (copied, it is not changed), to be reviewed and used as <file>. When there is
+#     none, <file> is created from the template, to be filled in
+#   - upgrade: <file> is kept. When the published one changed (env: keys added or
+#     removed), <file>.new (the new one, with the values of <file> for env files) and
+#     <file>.diff (diff -u <file> <file>.new) are created, to be applied manually
+# Sets CONFIG_PENDING when a file still has to be reviewed or filled in
+setupConfigFiles(){
+	CONFIG_PENDING=""
+	CONFIG_UPDATES=""
+	# The files hold passwords
+	previous_umask=$(umask)
+	umask 077
+
+	for config in $CONFIG_FILES; do
+		target="$DBSYNC_DIR/$config"
+		template=$(configTemplate "$config")
+
+		if [ -f "$target" ]; then
+			rm -f "$target.new" "$target.diff"
+
+			case "$config" in
+				*.env)
+					mergeEnv "$template" "$target" > "$target.new"
+					[ "$(envKeys "$target")" = "$(envKeys "$target.new")" ] && rm -f "$target.new" ;;
+				*)
+					cmp -s "$template" "$target" || cp "$template" "$target.new" ;;
+			esac
+
+			if [ -f "$target.new" ]; then
+				chmod --reference="$target" "$target.new"
+				# Run in DBSYNC_DIR so that it can be applied there with: patch < <file>.diff
+				(cd "$DBSYNC_DIR" && diff -u "$config" "$config.new" > "$config.diff") || true
+				CONFIG_UPDATES="$CONFIG_UPDATES $target.diff"
+			fi
+			continue
+		fi
+
+		if [ -f "$target.mig" ]; then
+			echo "$target.mig EXISTS (FROM A PREVIOUS RUN), IT IS KEPT"
+		else
+			EXISTING_CONFIG_SOURCES=""
+			# Not in a subshell, so that EXISTING_CONFIG_SOURCES is set
+			existingConfig "$config" > "$target.mig.values"
+
+			if [ -n "$EXISTING_CONFIG_SOURCES" ]; then
+				case "$config" in
+					*.env) mergeEnv "$template" "$target.mig.values" > "$target.mig" ;;
+					*) cp "$target.mig.values" "$target.mig" ;;
+				esac
+				rm -f "$target.mig.values"
+				chmod 600 "$target.mig"
+				echo "MIGRATED THE EXISTING CONFIGURATION ($EXISTING_CONFIG_SOURCES) INTO $target.mig"
+
+				case "$config" in
+					*.env)
+						# Keys of the template the existing configuration does not have
+						placeholders=$(awk -F= 'NR == FNR { if (/^[A-Za-z_][A-Za-z0-9_.]*=/) template[$0] = 1; next }
+							/^[A-Za-z_][A-Za-z0-9_.]*=[A-Z][A-Z0-9_]*$/ && ($0 in template) { print $1 }' "$template" "$target.mig")
+						if [ -n "$placeholders" ]; then
+							echo "WARNING: not in the existing configuration, still the template placeholders in $target.mig:" $placeholders
+						fi ;;
+				esac
+
+				if grep -q '^[^#]*=.*\$' "$target.mig"; then
+					echo "WARNING: $target.mig has values with \$. They are used as written now, so a \$\$"
+					echo "that the old compose file turned into \$ must be changed to a single \$"
+				fi
+			else
+				rm -f "$target.mig.values"
+				cp "$template" "$target"
+				chmod 600 "$target"
+				echo "$target WAS CREATED FROM THE TEMPLATE, FILL IT IN"
+				CONFIG_PENDING="$CONFIG_PENDING $target"
+				continue
+			fi
+		fi
+
+		answer=""
+		if [ -t 0 ]; then
+			printf "Use %s as %s? [y/N]: " "$target.mig" "$target"
+			read -r answer
+		fi
+
+		case "$answer" in
+			y|Y|yes)
+				cp "$target.mig" "$target"
+				chmod 600 "$target"
+				echo "$target CREATED FROM $target.mig" ;;
+			*)
+				CONFIG_PENDING="$CONFIG_PENDING $target.mig" ;;
+		esac
+	done
+
+	umask "$previous_umask"
+	rm -fr "$DEPLOY_STAGING_DIR"
 }
 
 # Is the compose file $1 (relative to the project dir) included by dbsync.sh in the main compose file
@@ -592,26 +788,25 @@ enableDbsync(){
 	chooseMainComposeFile
 	checkDocker
 	installOras
-	pullDeploymentFiles
 	setDbsyncComposeFiles
 
-	env_files="eip.env"
-	echo " $DBSYNC_COMPOSE_PATHS " | grep -q " $MGT_DB_COMPOSE_PATH " && env_files="$env_files mgt-db.env"
+	CONFIG_FILES="eip.env"
+	echo " $DBSYNC_COMPOSE_PATHS " | grep -q " $MGT_DB_COMPOSE_PATH " && CONFIG_FILES="$CONFIG_FILES mgt-db.env mgt-db.my.cnf"
 
-	created_env_files=""
-	for env_file in $env_files; do
-		if [ ! -f "$DBSYNC_DIR/$env_file" ]; then
-			cp "$DBSYNC_DIR/${env_file%.env}.template.env" "$DBSYNC_DIR/$env_file"
-			chmod 600 "$DBSYNC_DIR/$env_file"
-			created_env_files="$created_env_files $DBSYNC_DIR/$env_file"
-		fi
-	done
+	mkdir -p "$DBSYNC_DIR"
+	pullDeploymentFiles
+	setupConfigFiles
 
-	if [ -n "$created_env_files" ]; then
+	if [ -n "$CONFIG_PENDING" ]; then
 		echo ""
-		echo "CREATED FROM THE TEMPLATES:$created_env_files"
-		echo "Fill them in with the values of this server (values are used as written, \$ included)"
-		echo "and run $0 --enable again."
+		echo "TO BE REVIEWED OR FILLED IN BEFORE DBSYNC CAN BE ENABLED:"
+		for file in $CONFIG_PENDING; do
+			case "$file" in
+				*.mig) echo "  $file: review it and rename it to $(basename "${file%.mig}") (mv $file ${file%.mig})" ;;
+				*) echo "  $file: fill it in with the values of this server" ;;
+			esac
+		done
+		echo "The values are used as written (\$ included). Then run $0 --enable again."
 		exit 2
 	fi
 
@@ -624,6 +819,14 @@ enableDbsync(){
 	fi
 
 	includeDbsync
+
+	if [ -n "$CONFIG_UPDATES" ]; then
+		echo ""
+		echo "THE PUBLISHED CONFIGURATION CHANGED, THE CURRENT FILES WERE KEPT. Apply the changes manually:"
+		for file in $CONFIG_UPDATES; do
+			echo "  $file (the new file is ${file%.diff}.new)"
+		done
+	fi
 
 	echo ""
 	echo "DBSYNC ENABLED. Start or update it with:"
