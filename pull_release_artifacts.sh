@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs on the HF server, from the dbsync dir of the OpenMRS docker project (ex:
-# openmrs-docker-2.6.11/dbsync), where everything related to dbsync lives:
-#   docker-compose.yml   the dbsync service (included by ../docker-compose.yml)
+# openmrs-docker-2.6.11/dbsync), or on the central server, from the dbsync dir of
+# centralization-docker-setup. Everything related to dbsync lives there:
+#   docker-compose.yml   the dbsync service (included by the main compose file)
 #   eip.env              the site configuration (created from eip.template.env)
 #   install.sh           mounted at /home/eip/install.sh
 #   release_stuff/       the dir is mounted at /home/openmrs-eip-docker
@@ -9,8 +10,9 @@
 #
 # Pulls the container image referenced by docker-compose.yml and the release
 # published by publish_release_artifacts.sh from hub.csaude.org.mz with oras for the
-# OpenMRS version of the HF, verifies the checksums and installs (only the files
-# whose local copy is missing or does not match the published .SHA256 are downloaded):
+# OpenMRS version of the HF (or for the central server), verifies the checksums and
+# installs (only the files whose local copy is missing or does not match the
+# published .SHA256 are downloaded):
 #   - release_stuff.tar.gz -> release_stuff/ (replaces the existing one)
 #   - install.sh           -> install.sh
 #   - the jars (+ .SHA256) -> shared/releases/EIP-Release-<release_tag>,
@@ -19,13 +21,15 @@
 # This script, docker-compose.yml and eip.template.env are installed and updated
 # by dbsync.sh --enable
 #
-# Usage: ./pull_release_artifacts.sh [openmrs_version] [release_tag]
+# Usage: ./pull_release_artifacts.sh [openmrs_version|central] [release_tag]
+#   central         the release of the central server (dbsync-central). Used when
+#                   docker-compose.yml is the one of dbsync-central
 #   openmrs_version 2.6.11 or 2.3.3. When not given it is detected from the MySQL
 #                   version of the OpenMRS database configured in eip.env
 #                   (same rule as release_stuff/scripts/release_info.sh: 5.x -> 2.3.3,
 #                   8.x -> 2.6.11) and asked for if it can't be detected
 #   release_tag     ex: V11.1.0, defaults to the latest release published for
-#                   openmrs_version
+#                   openmrs_version (or central)
 #
 # Env:
 #   EIP_ARTIFACT_REPO  registry repository (default: hub.csaude.org.mz/dbsync/openmrs-eip-release)
@@ -103,7 +107,15 @@ determineMysqlVersion(){
 
 OPENMRS_VERSION="$1"
 
-if [ -z "$OPENMRS_VERSION" ]; then
+# The release is chosen by the dbsync service of the compose file: central (dbsync-central)
+# or remote (the release for the OpenMRS version of the HF)
+if [ -z "$OPENMRS_VERSION" ] && grep -q '^\s*dbsync-central:' "$COMPOSE_FILE" 2>/dev/null; then
+	OPENMRS_VERSION="central"
+fi
+
+if [ "$OPENMRS_VERSION" = "central" ]; then
+	echo "PULLING THE RELEASE OF THE CENTRAL SERVER"
+elif [ -z "$OPENMRS_VERSION" ]; then
 	echo "DETECTING THE OPENMRS VERSION FROM THE MYSQL VERSION"
 
 	MYSQL_VERSION=$(determineMysqlVersion || true)
@@ -139,29 +151,37 @@ if [ -z "$OPENMRS_VERSION" ]; then
 	done
 fi
 
-if ! echo "$OPENMRS_VERSIONS" | tr ' ' '\n' | grep -qx "$OPENMRS_VERSION"; then
-	echo "Unsupported OpenMRS version '$OPENMRS_VERSION'. Supported: $OPENMRS_VERSIONS" >&2
+if [ "$OPENMRS_VERSION" != "central" ] && ! echo "$OPENMRS_VERSIONS" | tr ' ' '\n' | grep -qx "$OPENMRS_VERSION"; then
+	echo "Unsupported OpenMRS version '$OPENMRS_VERSION'. Supported: $OPENMRS_VERSIONS and central" >&2
 	exit 1
+fi
+
+# Suffix of the release tags and how the release is named in the messages
+RELEASE_VARIANT="$OPENMRS_VERSION"
+if [ "$RELEASE_VARIANT" = "central" ]; then
+	RELEASE_FOR="THE CENTRAL SERVER"
+else
+	RELEASE_FOR="OPENMRS $OPENMRS_VERSION"
 fi
 
 RELEASE_VERSION_TAG="$2"
 
 if [ -z "$RELEASE_VERSION_TAG" ]; then
-	# Release tags published for this OpenMRS version, oldest first
-	RELEASE_TAGS=$(oras repo tags "$EIP_ARTIFACT_REPO" | sed -n "s/^\(.*\)-$OPENMRS_VERSION\$/\1/p" | sort -V)
+	# Release tags published for this OpenMRS version (or central), oldest first
+	RELEASE_TAGS=$(oras repo tags "$EIP_ARTIFACT_REPO" | sed -n "s/^\(.*\)-$RELEASE_VARIANT\$/\1/p" | sort -V)
 
 	if [ -z "$RELEASE_TAGS" ]; then
-		echo "No release found in $EIP_ARTIFACT_REPO for OpenMRS $OPENMRS_VERSION" >&2
+		echo "No release found in $EIP_ARTIFACT_REPO for $RELEASE_FOR" >&2
 		exit 1
 	fi
 
 	RELEASE_VERSION_TAG=$(echo "$RELEASE_TAGS" | tail -n 1)
 
-	echo "Using the latest release for OpenMRS $OPENMRS_VERSION: $RELEASE_VERSION_TAG"
+	echo "Using the latest release for $RELEASE_FOR: $RELEASE_VERSION_TAG"
 fi
 
 RELEASE_NAME="EIP-Release-$RELEASE_VERSION_TAG"
-ARTIFACT_REF="$EIP_ARTIFACT_REPO:$RELEASE_VERSION_TAG-$OPENMRS_VERSION"
+ARTIFACT_REF="$EIP_ARTIFACT_REPO:$RELEASE_VERSION_TAG-$RELEASE_VARIANT"
 RELEASES_DIR="$SHARED_DIR/releases/$RELEASE_NAME"
 STAGING_DIR="$STOCK_DIR/.release-pull"
 # SHA256 of the release_stuff archive last installed in STOCK_DIR
@@ -269,4 +289,4 @@ for jar in $JARS; do
 	mv -f "$STAGING_DIR/$jar.SHA256" "$RELEASES_DIR/"
 done
 
-echo "$RELEASE_NAME FOR OPENMRS $OPENMRS_VERSION INSTALLED ($DOWNLOADED FILE(S) DOWNLOADED)"
+echo "$RELEASE_NAME FOR $RELEASE_FOR INSTALLED ($DOWNLOADED FILE(S) DOWNLOADED)"

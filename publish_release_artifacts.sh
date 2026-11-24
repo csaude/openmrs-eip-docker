@@ -13,14 +13,19 @@
 # The artifacts are tagged <release_tag>-<openmrs_version> (ex: V11.1.0-2.6.11)
 # and are pulled on the HF server with pull_release_artifacts.sh
 #
-# Then pushes the deployment artifact <DEPLOY_ARTIFACT_REPO>:latest, installed in
-# the dbsync dir of the HF by dbsync.sh --enable, containing:
-#   - pull_release_artifacts.sh
-#   - docker-compose.yml (the dbsync service)
-#   - eip.template.env
+# Then does the same for the central server (dbsync-central) from ./central: the jars
+# referenced by ./central/release_stuff/scripts/release_info.sh, ./central/release_stuff
+# and ./central/install.sh, tagged <release_tag>-central (ex: 1.9.2-central)
+#
+# Then pushes the deployment artifacts, installed in the dbsync dir of the server by
+# dbsync.sh --enable, each containing pull_release_artifacts.sh, docker-compose.yml
+# (the dbsync service) and eip.template.env:
+#   - <DEPLOY_ARTIFACT_REPO>:remote (also tagged latest) from ./
+#   - <DEPLOY_ARTIFACT_REPO>:central from ./central, which also contains the dbsync
+#     management database (docker-compose.mgt-db.yml, mgt-db.template.env, mgt-db.my.cnf)
 #
 # Finally builds the container image from ./Dockerfile and pushes it with the
-# name referenced by ./docker-compose.yml
+# name referenced by ./docker-compose.yml (the remote and the central use the same image)
 #
 # Usage: ./publish_release_artifacts.sh
 #
@@ -40,6 +45,8 @@ EIP_ARTIFACT_REPO="${EIP_ARTIFACT_REPO:-hub.csaude.org.mz/dbsync/openmrs-eip-rel
 DEPLOY_ARTIFACT_REPO="${DEPLOY_ARTIFACT_REPO:-hub.csaude.org.mz/dbsync/dbsync-deploy}"
 DEPLOY_ARTIFACT_TYPE="application/vnd.csaude.openmrs-eip.deploy"
 DEPLOY_FILES="pull_release_artifacts.sh docker-compose.yml eip.template.env"
+CENTRAL_DIR="$SCRIPT_DIR/central"
+CENTRAL_DEPLOY_FILES="docker-compose.yml docker-compose.mgt-db.yml eip.template.env mgt-db.template.env mgt-db.my.cnf"
 WORK_DIR="${WORK_DIR:-$SCRIPT_DIR/build/release-artifacts}"
 GIT_REPO_URL="https://github.com/csaude/openmrs-eip-docker"
 RELEASE_BASE_URL="https://github.com/csaude/openmrs-eip-docker/releases/download"
@@ -64,6 +71,11 @@ if [ "$PUBLISH_IMAGE" = "true" ]; then
 		echo "Could not read the image name from $COMPOSE_FILE" >&2
 		exit 1
 	fi
+
+	if ! grep -q "image: *$IMAGE\$" "$CENTRAL_DIR/docker-compose.yml"; then
+		echo "$CENTRAL_DIR/docker-compose.yml does not use $IMAGE, the image of $COMPOSE_FILE" >&2
+		exit 1
+	fi
 fi
 
 for cmd in $REQUIRED_CMDS; do
@@ -76,8 +88,8 @@ done
 # Commit of this checkout, recorded in the artifacts
 GIT_REVISION=$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)
 
-if [ -n "$(git -C "$SCRIPT_DIR" status --porcelain release_stuff install.sh $DEPLOY_FILES 2>/dev/null)" ]; then
-	echo "WARNING: release_stuff, install.sh or the deployment files have uncommitted changes, they will be published"
+if [ -n "$(git -C "$SCRIPT_DIR" status --porcelain release_stuff install.sh $DEPLOY_FILES central 2>/dev/null)" ]; then
+	echo "WARNING: release_stuff, install.sh, central or the deployment files have uncommitted changes, they will be published"
 	GIT_REVISION="$GIT_REVISION-dirty"
 fi
 
@@ -112,20 +124,20 @@ RELEASE_DIR="$WORK_DIR/$RELEASE_NAME"
 
 echo "CHECKING $RELEASE_NAME JARS:" $JARS
 
-# RELEASE_DIR is kept between runs: the .SHA256 files are always downloaded and a
-# jar only when the local copy is missing or does not match its .SHA256
-mkdir -p "$RELEASE_DIR"
-cd "$RELEASE_DIR"
-
 DOWNLOADED=0
 
-for jar in $JARS; do
-	url="$RELEASE_BASE_URL/$RELEASE_VERSION_TAG/$jar"
+# Downloads the jar at the url $1 (+ its .SHA256) into the current dir. The dir is
+# kept between runs: the .SHA256 is always downloaded and the jar only when the
+# local copy is missing or does not match it
+downloadJar(){
+	url="$1"
+	jar=$(basename "$url")
+
 	curl -fsSL --retry 5 --retry-delay 10 -o "$jar.SHA256" "$url.SHA256"
 
 	if [ -f "$jar" ] && sha256sum -c --status "$jar.SHA256"; then
-		echo "$jar IS UP TO DATE IN $RELEASE_DIR"
-		continue
+		echo "$jar IS UP TO DATE IN $(pwd)"
+		return 0
 	fi
 
 	echo "DOWNLOADING $jar"
@@ -137,17 +149,30 @@ for jar in $JARS; do
 	sha256sum -c "$jar.SHA256"
 
 	DOWNLOADED=$((DOWNLOADED + 1))
+}
+
+# Archives the release_stuff dir of $1 and copies its install.sh into the current
+# dir, each with a .SHA256
+packRelease(){
+	echo "ARCHIVING $1/release_stuff INTO $RELEASE_STUFF_ARCHIVE"
+
+	tar -czf "$RELEASE_STUFF_ARCHIVE" -C "$1" release_stuff
+	sha256sum "$RELEASE_STUFF_ARCHIVE" > "$RELEASE_STUFF_ARCHIVE.SHA256"
+
+	cp "$1/$INSTALL_SCRIPT" "$INSTALL_SCRIPT"
+	sha256sum "$INSTALL_SCRIPT" > "$INSTALL_SCRIPT.SHA256"
+}
+
+mkdir -p "$RELEASE_DIR"
+cd "$RELEASE_DIR"
+
+for jar in $JARS; do
+	downloadJar "$RELEASE_BASE_URL/$RELEASE_VERSION_TAG/$jar"
 done
 
 echo "$RELEASE_NAME JARS READY ($DOWNLOADED DOWNLOADED)"
 
-echo "ARCHIVING $SCRIPT_DIR/release_stuff INTO $RELEASE_STUFF_ARCHIVE"
-
-tar -czf "$RELEASE_STUFF_ARCHIVE" -C "$SCRIPT_DIR" release_stuff
-sha256sum "$RELEASE_STUFF_ARCHIVE" > "$RELEASE_STUFF_ARCHIVE.SHA256"
-
-cp "$SCRIPT_DIR/$INSTALL_SCRIPT" "$INSTALL_SCRIPT"
-sha256sum "$INSTALL_SCRIPT" > "$INSTALL_SCRIPT.SHA256"
+packRelease "$SCRIPT_DIR"
 
 for mapping in $OPENMRS_DBSYNC_VERSIONS; do
 	openmrs_version="${mapping%%:*}"
@@ -173,20 +198,82 @@ for mapping in $OPENMRS_DBSYNC_VERSIONS; do
 	echo "$RELEASE_NAME FOR OPENMRS $openmrs_version PUBLISHED AS $ARTIFACT_REF"
 done
 
-DEPLOY_ARTIFACT_REF="$DEPLOY_ARTIFACT_REPO:latest"
+# The central release: release_info.sh can be read as is, its jar urls only use RELEASE_VERSION_TAG
+CENTRAL_RELEASE_INFO="$CENTRAL_DIR/release_stuff/scripts/release_info.sh"
+CENTRAL_RELEASE_VERSION_TAG=$(sed -n 's/^export RELEASE_VERSION_TAG="\(.*\)"/\1/p' "$CENTRAL_RELEASE_INFO")
+CENTRAL_JAR_URLS=$(sed -n 's/^export .*_RELEASE_URL="\(.*\)"/\1/p' "$CENTRAL_RELEASE_INFO" \
+	| sed "s/\${RELEASE_VERSION_TAG}/$CENTRAL_RELEASE_VERSION_TAG/g")
 
-echo "PUSHING THE DEPLOYMENT FILES ($DEPLOY_FILES) TO $DEPLOY_ARTIFACT_REF"
+if [ -z "$CENTRAL_RELEASE_VERSION_TAG" ] || [ -z "$CENTRAL_JAR_URLS" ]; then
+	echo "Could not read the release information from $CENTRAL_RELEASE_INFO" >&2
+	exit 1
+fi
 
-# Pushed from SCRIPT_DIR so that the files keep their bare names
-(cd "$SCRIPT_DIR" && oras push "$DEPLOY_ARTIFACT_REF" \
-	--artifact-type "$DEPLOY_ARTIFACT_TYPE" \
-	--annotation "org.opencontainers.image.title=dbsync-deploy" \
-	--annotation "org.opencontainers.image.version=$RELEASE_VERSION_TAG" \
+CENTRAL_RELEASE_NAME="EIP-Release-$CENTRAL_RELEASE_VERSION_TAG"
+CENTRAL_RELEASE_DIR="$WORK_DIR/central/$CENTRAL_RELEASE_NAME"
+CENTRAL_JARS=""
+DOWNLOADED=0
+
+echo "CHECKING $CENTRAL_RELEASE_NAME JARS OF THE CENTRAL SERVER:" $CENTRAL_JAR_URLS
+
+mkdir -p "$CENTRAL_RELEASE_DIR"
+cd "$CENTRAL_RELEASE_DIR"
+
+for url in $CENTRAL_JAR_URLS; do
+	downloadJar "$url"
+	CENTRAL_JARS="$CENTRAL_JARS $(basename "$url")"
+done
+
+echo "$CENTRAL_RELEASE_NAME JARS READY ($DOWNLOADED DOWNLOADED)"
+
+packRelease "$CENTRAL_DIR"
+
+ARTIFACT_REF="$EIP_ARTIFACT_REPO:$CENTRAL_RELEASE_VERSION_TAG-central"
+FILES="$CENTRAL_JARS $RELEASE_STUFF_ARCHIVE $INSTALL_SCRIPT"
+
+echo "PUSHING $CENTRAL_RELEASE_NAME FOR THE CENTRAL SERVER TO $ARTIFACT_REF"
+
+oras push "$ARTIFACT_REF" \
+	--artifact-type "$ARTIFACT_TYPE" \
+	--annotation "org.opencontainers.image.title=$CENTRAL_RELEASE_NAME" \
+	--annotation "org.opencontainers.image.version=$CENTRAL_RELEASE_VERSION_TAG" \
 	--annotation "org.opencontainers.image.source=$GIT_REPO_URL" \
 	--annotation "org.opencontainers.image.revision=$GIT_REVISION" \
-	$DEPLOY_FILES)
+	--annotation "mz.org.csaude.eip.dbsync-mode=central" \
+	$(for file in $FILES; do echo "$file" "$file.SHA256"; done)
 
-echo "DEPLOYMENT FILES PUBLISHED AS $DEPLOY_ARTIFACT_REF"
+echo "$CENTRAL_RELEASE_NAME FOR THE CENTRAL SERVER PUBLISHED AS $ARTIFACT_REF"
+
+# Pushes pull_release_artifacts.sh and the deployment files $3 of the dir $2 with the
+# tags $1 (comma separated)
+pushDeploymentFiles(){
+	deploy_ref="$DEPLOY_ARTIFACT_REPO:$1"
+	stage_dir="$WORK_DIR/deploy-${1%%,*}"
+
+	echo "PUSHING THE DEPLOYMENT FILES ($3) OF $2 TO $deploy_ref"
+
+	# Staged so that the files are pushed with their bare names (pull_release_artifacts.sh
+	# is the same for every mode)
+	rm -fr "$stage_dir"
+	mkdir -p "$stage_dir"
+	cp "$SCRIPT_DIR/pull_release_artifacts.sh" "$stage_dir/"
+	(cd "$2" && cp $3 "$stage_dir/")
+
+	(cd "$stage_dir" && oras push "$deploy_ref" \
+		--artifact-type "$DEPLOY_ARTIFACT_TYPE" \
+		--annotation "org.opencontainers.image.title=dbsync-deploy" \
+		--annotation "org.opencontainers.image.version=$RELEASE_VERSION_TAG" \
+		--annotation "org.opencontainers.image.source=$GIT_REPO_URL" \
+		--annotation "org.opencontainers.image.revision=$GIT_REVISION" \
+		--annotation "mz.org.csaude.eip.dbsync-mode=${1%%,*}" \
+		pull_release_artifacts.sh $3)
+
+	echo "DEPLOYMENT FILES PUBLISHED AS $deploy_ref"
+}
+
+# latest is the tag pulled by the first versions of dbsync.sh (remote only)
+pushDeploymentFiles "remote,latest" "$SCRIPT_DIR" "docker-compose.yml eip.template.env"
+pushDeploymentFiles "central" "$CENTRAL_DIR" "$CENTRAL_DEPLOY_FILES"
 
 if [ "$PUBLISH_IMAGE" = "true" ]; then
 	echo "BUILDING CONTAINER IMAGE $IMAGE"

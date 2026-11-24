@@ -1,5 +1,6 @@
 #!/bin/sh
 # script for install cron jobs. The cron jobs a picked up from $HOME_DIR/cron
+# (one crontab line per file)
 #
 
 # Set environment.
@@ -17,15 +18,18 @@ fi
 
 cd $CRONS_HOME
 
-cp cron /etc/crontabs/root
+: > CRONTAB
 
-for FILE in *.sh; do 
- 	echo "INSTALLING CRON ON $FILE" | tee -a $LOG_DIR/cron_install.log
-	./$FILE
-   	echo "CRON ON $FILE INSTALLED" | tee -a $LOG_DIR/cron_install.log
+for FILE in *.sh; do
+	echo "INSTALLING CRON ON $FILE" | tee -a $LOG_DIR/cron_install.log
+	cat ./$FILE >> CRONTAB
+	echo "" >> CRONTAB
+	echo "CRON ON $FILE INSTALLED" | tee -a $LOG_DIR/cron_install.log
 	echo "Cron installed on $timestamp" > "$FILE"_installed
-
 done
 
-echo "AL CRONS WERE INSTALLED" | tee -a $LOG_DIR/cron_install.log
+crontab CRONTAB
 
+rm CRONTAB
+
+echo "ALL CRONS WERE INSTALLED" | tee -a $LOG_DIR/cron_install.log
