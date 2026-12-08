@@ -1,4 +1,5 @@
-# Image for the openmrs-eip (dbsync) remote container.
+# Image for the openmrs-eip (dbsync) containers: dbsync-remote (HF) and dbsync-central
+# (central server).
 #
 # Replaces the old hub.csaude.org.mz/base/java:17-debian-11 base, whose Debian 11
 # apt repositories are no longer available. Everything that apt_install.sh used to

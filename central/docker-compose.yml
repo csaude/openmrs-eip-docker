@@ -1,0 +1,30 @@
+services:
+    dbsync-central:
+        image: hub.csaude.org.mz/dbsync/java:17-debian-13
+        command: /home/eip/install.sh
+        container_name: dbsync-central
+        # The databases are not listed: they are not services of the compose project
+        # when they run outside of it (docker-compose.prod.no.db.yml). install.sh waits
+        # for them
+        depends_on:
+            - openmrs-central
+            - artemis
+        # raw: the values are used as written, $ is not interpolated (so nothing from
+        # the .env of the project that includes this file gets into them)
+        env_file:
+            - path: ./eip.env
+              format: raw
+        environment:
+            - home_dir=/home/eip
+            - shared_dir=/home/eip/shared
+        ports:
+            - "${port_dbsync_console:-8081}:8081"
+            - "${port_dbsync_remote_debug:-8000}:8000"
+        working_dir: /home/eip
+        volumes:
+            - /etc/timezone:/etc/timezone:ro
+            - /etc/localtime:/etc/localtime:ro
+            - ./install.sh:/home/eip/install.sh
+            - ./:/home/openmrs-eip-docker
+            - ./shared:/home/eip/shared
+        restart: unless-stopped

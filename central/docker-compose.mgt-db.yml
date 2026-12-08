@@ -1,0 +1,24 @@
+# The dbsync management database of the central server. Included by dbsync.sh only
+# when the main compose file runs it (not with docker-compose.prod.no.db.yml)
+services:
+    mysql-dbsync-central:
+        image: mysql:8.4.3
+        stop_grace_period: 4h
+        container_name: mysql-dbsync-central
+        # raw: the values are used as written, $ is not interpolated
+        env_file:
+            - path: ./mgt-db.env
+              format: raw
+        ports:
+            - "${port_mysql_dbsync_central:-3308}:3306"
+        volumes:
+            - /etc/localtime:/etc/localtime:ro
+            - ./mgt-db.my.cnf:/etc/mysql/my.cnf:ro
+            - ./shared/logs/mysql/dbsync-01:/var/log/mysql
+            - dbSyncCentralDbData:/var/lib/mysql
+        restart: unless-stopped
+
+# The volume of the existing central server, so its data is kept
+volumes:
+    dbSyncCentralDbData:
+        external: true

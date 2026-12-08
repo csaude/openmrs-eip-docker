@@ -1,0 +1,20 @@
+<routes xmlns="http://camel.apache.org/schema/spring">
+    <route id="shutdown-route">
+        <from uri="direct:shutdown-route" />
+
+        <choice>
+            <when>
+                <method beanType="org.openmrs.eip.app.AppUtils" method="isShuttingDown()" />
+                <log loggingLevel="DEBUG" message="The application is already shutting down" />
+            </when>
+            <otherwise>
+                <log loggingLevel="ERROR" message="An error occurred, ${exception.printStackTrace()}" />
+
+                <script>
+                    <method beanType="org.openmrs.eip.app.AppUtils" method="shutdown()" />
+                </script>
+            </otherwise>
+        </choice>
+
+    </route>
+</routes>
